@@ -17,7 +17,7 @@ use instant::Instant;
 use crate::arc_consistency::{
     establish_arc_consistency, ArcConsistencyAdapter, ArcConsistencyFailure, EliminationSet,
 };
-use crate::grid_config::{Choice, Crossing, GridConfig, SlotId};
+use crate::grid_config::{Choice, Crossing, GridConfig, OwnedGridConfig, SlotId};
 use crate::types::WordId;
 use crate::util::{build_glyph_counts_by_cell, GlyphCountsByCell};
 
@@ -528,11 +528,30 @@ pub fn find_fill_for_seed(
     crossing_weights: &mut [f32],
     elimination_sets: &mut [EliminationSet],
 ) -> Result<FillSuccess, FillFailure> {
+    search_attempt(
+        config,
+        slots.clone(),
+        deadline,
+        max_backtracks,
+        rng_seed,
+        crossing_weights,
+        elimination_sets,
+    )
+}
+
+#[allow(clippy::too_many_lines)]
+fn search_attempt(
+    config: &GridConfig,
+    mut slots: Vec<Slot>,
+    deadline: Option<Instant>,
+    max_backtracks: usize,
+    rng_seed: u64,
+    crossing_weights: &mut [f32],
+    elimination_sets: &mut [EliminationSet],
+) -> Result<FillSuccess, FillFailure> {
     let start = Instant::now();
     let mut rng: SmallRng = SeedableRng::seed_from_u64(rng_seed);
     let mut statistics = Statistics::default();
-
-    let mut slots: Vec<Slot> = (*slots).clone();
 
     // Track slot choices made so far in the process.
     let mut choices: Vec<Choice> = Vec::with_capacity(config.slot_configs.len());
@@ -711,9 +730,30 @@ pub fn find_fill(
     timeout: Option<Duration>,
     elimination_sets: Option<&mut [EliminationSet]>,
 ) -> Result<FillSuccess, FillFailure> {
-    let start = Instant::now();
-    let deadline = timeout.map(|timeout| start + timeout);
+    find_fill_with_optional_initial_choice(config, timeout, elimination_sets, None)
+}
 
+/// Search for a valid fill while requiring an initial word choice for one slot.
+///
+/// This is equivalent to marking that slot as prefilled before beginning a search, but avoids
+/// rebuilding the grid configuration and word list when callers are evaluating many candidates
+/// against the same grid.
+pub fn find_fill_with_initial_choice(
+    config: &GridConfig,
+    timeout: Option<Duration>,
+    elimination_sets: Option<&mut [EliminationSet]>,
+    initial_choice: Choice,
+) -> Result<FillSuccess, FillFailure> {
+    find_fill_with_optional_initial_choice(config, timeout, elimination_sets, Some(initial_choice))
+}
+
+fn find_fill_with_optional_initial_choice(
+    config: &GridConfig,
+    timeout: Option<Duration>,
+    elimination_sets: Option<&mut [EliminationSet]>,
+    initial_choice: Option<Choice>,
+) -> Result<FillSuccess, FillFailure> {
+    let start = Instant::now();
     let mut owned_elimination_sets: Option<Vec<EliminationSet>> = None;
     let elimination_sets = elimination_sets.unwrap_or_else(|| {
         owned_elimination_sets = Some(EliminationSet::build_all(
@@ -723,103 +763,227 @@ pub fn find_fill(
         owned_elimination_sets.as_mut().unwrap()
     });
 
-    // Create basic Slot structs for the grid, which we can copy for each retry instead of having
-    // to regenerate from scratch.
-    let mut slots: Vec<Slot> = config
-        .slot_configs
-        .iter()
-        .map(|slot_config| {
-            let glyph_counts_by_cell = build_glyph_counts_by_cell(
-                config.word_list,
-                slot_config.length,
-                &config.slot_options[slot_config.id],
-            );
+    let baseline = SearchBaseline::prepare(config, elimination_sets, initial_choice)?;
+    baseline.search(config, elimination_sets, start, timeout, None)
+}
 
-            let is_fixed = slot_config
-                .complete_fill(config.fill, config.width)
-                .is_some();
+pub struct VerificationSession {
+    grid: OwnedGridConfig,
+    prepared: Option<(Option<SearchBaseline>, Vec<EliminationSet>)>,
+}
 
-            Slot {
-                id: slot_config.id,
-                length: slot_config.length,
-                eliminations: vec![None; config.word_list.words[slot_config.length].len()],
-                remaining_option_count: config.slot_options[slot_config.id].len(),
-                fixed_word_id: if is_fixed {
-                    assert_eq!(config.slot_options[slot_config.id].len(), 1);
-                    Some(config.slot_options[slot_config.id][0])
-                } else {
-                    None
-                },
-                fixed_glyph_counts_by_cell: if is_fixed {
-                    Some(glyph_counts_by_cell.clone())
-                } else {
-                    None
-                },
-                glyph_counts_by_cell,
-            }
-        })
-        .collect();
-
-    // Start tracking weights representing how problematic each crossing is in the grid. These are
-    // shared between retries so that we can learn from each one.
-    let mut crossing_weights: Vec<f32> = (0..config.crossing_count).map(|_| 1.0).collect();
-
-    // Establish initial arc consistency (including dupe-checking). If we can't even do that, we're
-    // obviously not going to be able to find a fill.
-    let slot_weights = calculate_slot_weights(config, &slots, &crossing_weights);
-    let mut initial_arc_consistency_time = Duration::default();
-    if !maintain_arc_consistency(
-        config,
-        &mut slots,
-        &mut crossing_weights,
-        &slot_weights,
-        &ArcConsistencyMode::Initial,
-        &mut initial_arc_consistency_time,
-        elimination_sets,
-    ) {
-        return Err(FillFailure::HardFailure);
-    }
-
-    // We cap the number of backtracks for each retry so that we don't get hung up for too long on a
-    // bad starting point.
-    let mut max_backtracks: usize = 500;
-
-    // Now keep trying to fill the grid until we either succeed or run out of time. Each attempt has
-    // a slightly larger `max_backtracks` value in addition to having a new RNG seed.
-    for retry_num in 0.. {
-        match find_fill_for_seed(
-            config,
-            &slots,
-            deadline,
-            max_backtracks,
-            retry_num,
-            &mut crossing_weights,
-            elimination_sets,
-        ) {
-            Ok(mut result) => {
-                result.statistics.retries = retry_num as usize;
-                result.statistics.try_time = result.statistics.total_time;
-                result.statistics.total_time = start.elapsed();
-                result.statistics.initial_arc_consistency_time = initial_arc_consistency_time;
-                return Ok(result);
-            }
-            Err(FillFailure::ExceededBacktrackLimit(_backtrack_count)) => {
-                // Ensure that we always increase `max_backtracks` by at least 1.
-                max_backtracks = (max_backtracks + 1)
-                    .max((max_backtracks as f32 * RETRY_GROWTH_FACTOR) as usize);
-            }
-            other_error => {
-                return other_error;
-            }
+impl VerificationSession {
+    pub fn new(grid: OwnedGridConfig) -> Self {
+        Self {
+            grid,
+            prepared: None,
         }
     }
 
-    unreachable!();
+    pub fn to_config_ref(&self) -> GridConfig<'_> {
+        self.grid.to_config_ref()
+    }
+
+    pub fn into_grid(self) -> OwnedGridConfig {
+        self.grid
+    }
+
+    pub fn verify(
+        &mut self,
+        choice: Choice,
+        timeout: Duration,
+    ) -> Result<FillSuccess, FillFailure> {
+        let start = Instant::now();
+        let config = self.grid.to_config_ref();
+        let (baseline, scratch) = self.prepared.get_or_insert_with(|| {
+            let mut scratch = EliminationSet::build_all(config.slot_configs, config.word_list);
+            let baseline = SearchBaseline::prepare(&config, &mut scratch, None).ok();
+            (baseline, scratch)
+        });
+        let baseline = baseline.as_ref().ok_or(FillFailure::HardFailure)?;
+        let slot = baseline
+            .slots
+            .get(choice.slot_id)
+            .ok_or(FillFailure::HardFailure)?;
+        if !config.slot_options[choice.slot_id].contains(&choice.word_id)
+            || slot.eliminations[choice.word_id].is_some()
+        {
+            return Err(FillFailure::HardFailure);
+        }
+        baseline.search(&config, scratch, start, Some(timeout), Some(choice))
+    }
+}
+
+struct SearchBaseline {
+    slots: Vec<Slot>,
+    slot_weights: Vec<f32>,
+    initial_arc_consistency_time: Duration,
+}
+
+impl SearchBaseline {
+    fn prepare(
+        config: &GridConfig,
+        elimination_sets: &mut [EliminationSet],
+        initial_choice: Option<Choice>,
+    ) -> Result<Self, FillFailure> {
+        // Create basic Slot structs for the grid, which we can copy for each retry instead of having
+        // to regenerate from scratch.
+        let mut slots: Vec<Slot> = config
+            .slot_configs
+            .iter()
+            .map(|slot_config| {
+                let glyph_counts_by_cell = build_glyph_counts_by_cell(
+                    config.word_list,
+                    slot_config.length,
+                    &config.slot_options[slot_config.id],
+                );
+
+                let is_fixed = slot_config
+                    .complete_fill(config.fill, config.width)
+                    .is_some();
+
+                Slot {
+                    id: slot_config.id,
+                    length: slot_config.length,
+                    eliminations: vec![None; config.word_list.words[slot_config.length].len()],
+                    remaining_option_count: config.slot_options[slot_config.id].len(),
+                    fixed_word_id: if is_fixed {
+                        assert_eq!(config.slot_options[slot_config.id].len(), 1);
+                        Some(config.slot_options[slot_config.id][0])
+                    } else {
+                        None
+                    },
+                    fixed_glyph_counts_by_cell: if is_fixed {
+                        Some(glyph_counts_by_cell.clone())
+                    } else {
+                        None
+                    },
+                    glyph_counts_by_cell,
+                }
+            })
+            .collect();
+
+        if let Some(choice) = initial_choice {
+            let Some(slot) = slots.get_mut(choice.slot_id) else {
+                return Err(FillFailure::HardFailure);
+            };
+
+            if !config.slot_options[choice.slot_id].contains(&choice.word_id) {
+                return Err(FillFailure::HardFailure);
+            }
+
+            slot.choose_word(config, choice.word_id);
+        }
+
+        // Start tracking weights representing how problematic each crossing is in the grid. These are
+        // shared between retries so that we can learn from each one.
+        let mut crossing_weights: Vec<f32> = (0..config.crossing_count).map(|_| 1.0).collect();
+
+        // Establish initial arc consistency (including dupe-checking). If we can't even do that, we're
+        // obviously not going to be able to find a fill.
+        let slot_weights = calculate_slot_weights(config, &slots, &crossing_weights);
+        let mut initial_arc_consistency_time = Duration::default();
+        if !maintain_arc_consistency(
+            config,
+            &mut slots,
+            &mut crossing_weights,
+            &slot_weights,
+            &ArcConsistencyMode::Initial,
+            &mut initial_arc_consistency_time,
+            elimination_sets,
+        ) {
+            return Err(FillFailure::HardFailure);
+        }
+
+        let slot_weights = calculate_slot_weights(config, &slots, &crossing_weights);
+        Ok(Self {
+            slots,
+            slot_weights,
+            initial_arc_consistency_time,
+        })
+    }
+
+    fn search(
+        &self,
+        config: &GridConfig,
+        elimination_sets: &mut [EliminationSet],
+        start: Instant,
+        timeout: Option<Duration>,
+        candidate: Option<Choice>,
+    ) -> Result<FillSuccess, FillFailure> {
+        let deadline = timeout.map(|timeout| start + timeout);
+        let mut crossing_weights = vec![1.0; config.crossing_count];
+        let mut initial_arc_consistency_time = if candidate.is_some() {
+            Duration::default()
+        } else {
+            self.initial_arc_consistency_time
+        };
+        // We cap the number of backtracks for each retry so that we don't get hung up for too long on a
+        // bad starting point.
+        let mut max_backtracks: usize = 500;
+
+        // Now keep trying to fill the grid until we either succeed or run out of time. Each attempt has
+        // a slightly larger `max_backtracks` value in addition to having a new RNG seed.
+        for retry_num in 0.. {
+            let mut slots = self.slots.clone();
+            if let Some(choice) = &candidate {
+                if config
+                    .abort
+                    .is_some_and(|abort| abort.load(Ordering::Relaxed))
+                {
+                    return Err(FillFailure::Abort);
+                }
+                if deadline.is_some_and(|limit| Instant::now() >= limit) {
+                    return Err(FillFailure::Timeout);
+                }
+                slots[choice.slot_id].remaining_option_count = 1;
+                if !maintain_arc_consistency(
+                    config,
+                    &mut slots,
+                    &mut crossing_weights,
+                    &self.slot_weights,
+                    &ArcConsistencyMode::Choice(choice.clone()),
+                    &mut initial_arc_consistency_time,
+                    elimination_sets,
+                ) {
+                    return Err(FillFailure::HardFailure);
+                }
+            }
+            match search_attempt(
+                config,
+                slots,
+                deadline,
+                max_backtracks,
+                retry_num,
+                &mut crossing_weights,
+                elimination_sets,
+            ) {
+                Ok(mut result) => {
+                    result.statistics.retries = retry_num as usize;
+                    result.statistics.try_time = result.statistics.total_time;
+                    result.statistics.total_time = start.elapsed();
+                    result.statistics.initial_arc_consistency_time = initial_arc_consistency_time;
+                    return Ok(result);
+                }
+                Err(FillFailure::ExceededBacktrackLimit(_backtrack_count)) => {
+                    // Ensure that we always increase `max_backtracks` by at least 1.
+                    max_backtracks = (max_backtracks + 1)
+                        .max((max_backtracks as f32 * RETRY_GROWTH_FACTOR) as usize);
+                }
+                other_error => {
+                    return other_error;
+                }
+            }
+        }
+
+        unreachable!();
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::backtracking_search::{find_fill, FillFailure};
+    use super::{Choice, VerificationSession};
+    use crate::backtracking_search::{find_fill, find_fill_with_initial_choice, FillFailure};
     use crate::grid_config::{
         generate_grid_config_from_template_string, render_grid, OwnedGridConfig,
     };
@@ -878,6 +1042,105 @@ mod tests {
             "{}",
             render_grid(&grid_config.to_config_ref(), &result.choices)
         );
+    }
+
+    #[test]
+    fn verification_session_matches_independent_searches() {
+        let words = ["ab", "ac", "bd", "cd", "aa", "bb", "xx", "ax"]
+            .into_iter()
+            .map(|word| (word.to_owned(), 100))
+            .collect();
+        let list = WordList::new(
+            vec![WordListSourceConfig {
+                id: "fixture".into(),
+                enabled: true,
+                normalization: None,
+                provider: WordListSourceConfigProvider::Memory { words },
+            }],
+            None,
+            Some(2),
+            None,
+        );
+        let mut grid = generate_grid_config_from_template_string(list, "..\n..", 0);
+        let abort = Arc::new(AtomicBool::new(false));
+        grid.abort = Some(abort.clone());
+        let mut expected = Vec::new();
+        for slot_id in 0..grid.slot_configs.len() {
+            let options = grid.slot_options[slot_id].clone();
+            for &word_id in &options {
+                grid.slot_options[slot_id] = vec![word_id];
+                let valid = match find_fill(&grid.to_config_ref(), None, None) {
+                    Ok(_) => true,
+                    Err(FillFailure::HardFailure) => false,
+                    Err(other) => panic!("Unexpected result: {other:?}"),
+                };
+                expected.push((Choice { slot_id, word_id }, valid));
+            }
+            grid.slot_options[slot_id] = options;
+        }
+        let mut session = VerificationSession::new(grid);
+        let timeout = Duration::from_secs(1);
+        let valid = expected.iter().find(|(_, valid)| *valid).unwrap().0.clone();
+        assert!(expected.iter().any(|(_, valid)| !valid));
+        assert!(matches!(
+            session.verify(valid.clone(), Duration::ZERO),
+            Err(FillFailure::Timeout)
+        ));
+        abort.store(true, Ordering::Relaxed);
+        assert!(matches!(
+            session.verify(valid, timeout),
+            Err(FillFailure::Abort)
+        ));
+        abort.store(false, Ordering::Relaxed);
+        for (choice, valid) in expected.iter().chain(expected.iter().rev()) {
+            match session.verify(choice.clone(), timeout) {
+                Ok(result) => {
+                    assert!(*valid);
+                    assert_eq!(result.choices[choice.slot_id].word_id, choice.word_id);
+                }
+                Err(FillFailure::HardFailure) => assert!(!valid),
+                Err(other) => panic!("Unexpected result: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_find_fill_with_initial_choice_keeps_choice() {
+        let word_list = WordList::new(
+            vec![WordListSourceConfig {
+                id: "test".to_string(),
+                enabled: true,
+                provider: WordListSourceConfigProvider::Memory {
+                    words: vec![
+                        ("ab".to_string(), 100),
+                        ("ac".to_string(), 100),
+                        ("bd".to_string(), 100),
+                        ("cd".to_string(), 100),
+                    ],
+                },
+                normalization: None,
+            }],
+            None,
+            Some(2),
+            None,
+        );
+        let grid_config = generate_grid_config_from_template_string(word_list, "..\n..", 0);
+        let config = grid_config.to_config_ref();
+
+        let baseline = find_fill(&config, None, None).expect("Failed to find a baseline fill");
+        let initial_choice = baseline
+            .choices
+            .iter()
+            .find(|choice| choice.slot_id == 0)
+            .expect("Baseline fill did not include the first slot")
+            .clone();
+
+        let result = find_fill_with_initial_choice(&config, None, None, initial_choice.clone())
+            .expect("Failed to find a fill with the forced choice");
+
+        assert!(result.choices.iter().any(|choice| {
+            choice.slot_id == initial_choice.slot_id && choice.word_id == initial_choice.word_id
+        }));
     }
 
     #[test]
