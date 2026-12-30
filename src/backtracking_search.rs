@@ -770,6 +770,7 @@ fn find_fill_with_optional_initial_choice(
 pub struct VerificationSession {
     grid: OwnedGridConfig,
     prepared: Option<(Option<SearchBaseline>, Vec<EliminationSet>)>,
+    solutions: Vec<Vec<Choice>>,
 }
 
 impl VerificationSession {
@@ -777,6 +778,7 @@ impl VerificationSession {
         Self {
             grid,
             prepared: None,
+            solutions: Vec::new(),
         }
     }
 
@@ -793,25 +795,181 @@ impl VerificationSession {
         choice: Choice,
         timeout: Duration,
     ) -> Result<FillSuccess, FillFailure> {
+        self.search(Some(choice), timeout)
+    }
+
+    pub fn solve(&mut self, timeout: Duration) -> Result<FillSuccess, FillFailure> {
+        self.search(None, timeout)
+    }
+
+    fn search(
+        &mut self,
+        candidate: Option<Choice>,
+        timeout: Duration,
+    ) -> Result<FillSuccess, FillFailure> {
         let start = Instant::now();
         let config = self.grid.to_config_ref();
+        if config.abort.is_some_and(|abort| abort.load(Ordering::Relaxed)) {
+            return Err(FillFailure::Abort);
+        }
+        if timeout.is_zero() {
+            return Err(FillFailure::Timeout);
+        }
         let (baseline, scratch) = self.prepared.get_or_insert_with(|| {
             let mut scratch = EliminationSet::build_all(config.slot_configs, config.word_list);
             let baseline = SearchBaseline::prepare(&config, &mut scratch, None).ok();
             (baseline, scratch)
         });
         let baseline = baseline.as_ref().ok_or(FillFailure::HardFailure)?;
-        let slot = baseline
-            .slots
-            .get(choice.slot_id)
-            .ok_or(FillFailure::HardFailure)?;
-        if !config.slot_options[choice.slot_id].contains(&choice.word_id)
-            || slot.eliminations[choice.word_id].is_some()
-        {
-            return Err(FillFailure::HardFailure);
+        let seed = if let Some(choice) = &candidate {
+            let slot = baseline
+                .slots
+                .get(choice.slot_id)
+                .ok_or(FillFailure::HardFailure)?;
+            if !config.slot_options[choice.slot_id].contains(&choice.word_id)
+                || slot.eliminations[choice.word_id].is_some()
+            {
+                return Err(FillFailure::HardFailure);
+            }
+            let words = &config.word_list.words[config.slot_configs[choice.slot_id].length];
+            let target = &words[choice.word_id].glyphs;
+            self.solutions.iter().rev().min_by_key(|solution| {
+                words[solution[choice.slot_id].word_id]
+                    .glyphs
+                    .iter()
+                    .zip(target.iter())
+                    .filter(|(old, new)| old != new)
+                    .count()
+            })
+        } else {
+            self.solutions.last()
+        };
+        let repair = seed.and_then(|solution| match &candidate {
+            Some(choice) if solution[choice.slot_id].word_id != choice.word_id => {
+                let budget = (timeout / 10).min(Duration::from_millis(100));
+                repair_fill(&config, scratch, solution, choice, start + budget)
+            }
+            _ => Some(FillSuccess {
+                choices: solution.clone(),
+                statistics: Statistics::default(),
+            }),
+        });
+        let mut result = match repair {
+            Some(result) => result,
+            None => baseline.search(&config, scratch, start, Some(timeout), candidate)?,
+        };
+        result.statistics.total_time = start.elapsed();
+        const HISTORY_LIMIT: usize = 8;
+        if let Some(index) = self.solutions.iter().position(|solution| {
+            solution.iter().zip(&result.choices).all(|(old, new)| old.word_id == new.word_id)
+        }) {
+            self.solutions[index..].rotate_left(1);
+        } else {
+            if self.solutions.len() == HISTORY_LIMIT {
+                self.solutions.remove(0);
+            }
+            self.solutions.push(result.choices.clone());
         }
-        baseline.search(&config, scratch, start, Some(timeout), Some(choice))
+        Ok(result)
     }
+}
+
+fn repair_neighborhood(config: &GridConfig, previous: &[Choice], candidate: &Choice) -> Vec<bool> {
+    let target = &config.slot_configs[candidate.slot_id];
+    let words = &config.word_list.words[target.length];
+    let old = &words[previous[target.id].word_id].glyphs;
+    let new = &words[candidate.word_id].glyphs;
+    let mut open = vec![false; previous.len()];
+    for (index, crossing) in target.crossings.iter().enumerate() {
+        if old[index] != new[index] {
+            if let Some(crossing) = crossing {
+                open[crossing.other_slot_id] = true;
+            }
+        }
+    }
+    for _ in 0..2 {
+        for (slot, expand) in config.slot_configs.iter().zip(open.clone()) {
+            if expand {
+                for crossing in slot.crossings.iter().flatten() {
+                    open[crossing.other_slot_id] = true;
+                }
+            }
+        }
+        open[target.id] = false;
+    }
+    open
+}
+
+fn repair_fill(
+    config: &GridConfig,
+    scratch: &mut [EliminationSet],
+    previous: &[Choice],
+    candidate: &Choice,
+    deadline: Instant,
+) -> Option<FillSuccess> {
+    let open = repair_neighborhood(config, previous, candidate);
+    if open.iter().filter(|&&editable| editable).count() * 2 > previous.len() {
+        return None;
+    }
+    let mut options = Vec::with_capacity(previous.len());
+    for slot in config.slot_configs {
+        if slot.id == candidate.slot_id {
+            options.push(vec![candidate.word_id]);
+        } else if !open[slot.id] {
+            options.push(vec![previous[slot.id].word_id]);
+        } else {
+            if Instant::now() >= deadline
+                || config
+                    .abort
+                    .is_some_and(|abort| abort.load(Ordering::Relaxed))
+            {
+                return None;
+            }
+            let mut domain = config.slot_options[slot.id].clone();
+            for (index, crossing) in slot.crossings.iter().enumerate() {
+                let Some(crossing) = crossing else { continue };
+                let other = &config.slot_configs[crossing.other_slot_id];
+                if open[other.id] {
+                    continue;
+                }
+                let fixed = if other.id == candidate.slot_id {
+                    candidate
+                } else {
+                    &previous[other.id]
+                };
+                let glyph = config.word_list.words[other.length][fixed.word_id].glyphs
+                    [crossing.other_slot_cell];
+                domain.retain(|&id| config.word_list.words[slot.length][id].glyphs[index] == glyph);
+            }
+            if domain.is_empty() {
+                return None;
+            }
+            options.push(domain);
+        }
+    }
+    if Instant::now() >= deadline {
+        return None;
+    }
+    let local = GridConfig {
+        slot_options: &options,
+        ..*config
+    };
+    let prepared = SearchBaseline::prepare(&local, scratch, None).ok()?;
+    if Instant::now() >= deadline {
+        return None;
+    }
+    let mut result = search_attempt(
+        &local,
+        prepared.slots,
+        Some(deadline),
+        20,
+        0,
+        &mut vec![1.0; local.crossing_count],
+        scratch,
+    )
+    .ok()?;
+    result.statistics.initial_arc_consistency_time = prepared.initial_arc_consistency_time;
+    Some(result)
 }
 
 struct SearchBaseline {
@@ -1045,6 +1203,81 @@ mod tests {
     }
 
     #[test]
+    fn warm_repair_can_reopen_a_distant_slot_to_avoid_duplicates() {
+        let words = ["ab", "ac", "bd", "cd", "ef", "eg", "fh", "gh"]
+            .into_iter()
+            .map(|word| (word.to_owned(), 100))
+            .collect();
+        let list = WordList::new(
+            vec![WordListSourceConfig {
+                id: "fixture".into(),
+                enabled: true,
+                normalization: None,
+                provider: WordListSourceConfigProvider::Memory { words },
+            }],
+            None,
+            Some(2),
+            None,
+        );
+        let grid = generate_grid_config_from_template_string(list, "..#..\n..#..", 0);
+        let timeout = Duration::from_secs(2);
+        let config = grid.to_config_ref();
+        let first = find_fill(&config, None, None).unwrap().choices;
+        let target = config
+            .slot_configs
+            .iter()
+            .find(|slot| slot.start_cell == (0, 0))
+            .unwrap()
+            .id;
+        let crossing = config.slot_configs[target].crossings[0]
+            .as_ref()
+            .unwrap()
+            .other_slot_id;
+        let distant = config
+            .slot_configs
+            .iter()
+            .find(|slot| slot.start_cell == (3, 0))
+            .unwrap()
+            .id;
+        let mut session = VerificationSession::new(grid);
+        let seed = session.verify(first[target].clone(), timeout).unwrap();
+        let change = Choice {
+            slot_id: target,
+            word_id: seed.choices[crossing].word_id,
+        };
+        let swap = Choice {
+            slot_id: target,
+            word_id: seed.choices[distant].word_id,
+        };
+        let config = session.to_config_ref();
+        let mut scratch = super::EliminationSet::build_all(config.slot_configs, config.word_list);
+        let repaired = super::repair_fill(
+            &config,
+            &mut scratch,
+            &seed.choices,
+            &change,
+            Instant::now() + timeout,
+        )
+        .unwrap();
+        assert_eq!(repaired.choices[target].word_id, change.word_id);
+        assert_eq!(
+            repaired.choices[distant].word_id,
+            seed.choices[distant].word_id
+        );
+        assert!(super::repair_fill(
+            &config,
+            &mut scratch,
+            &seed.choices,
+            &swap,
+            Instant::now() + timeout
+        )
+        .is_none());
+        let result = session.verify(swap.clone(), timeout).unwrap();
+        assert_eq!(result.choices[target].word_id, swap.word_id);
+        assert_ne!(result.choices[distant].word_id, swap.word_id);
+    }
+
+    #[test]
     fn verification_session_matches_independent_searches() {
         let words = ["ab", "ac", "bd", "cd", "aa", "bb", "xx", "ax"]
             .into_iter()
@@ -1092,6 +1325,10 @@ mod tests {
             Err(FillFailure::Abort)
         ));
         abort.store(false, Ordering::Relaxed);
+        let solved = session.solve(timeout).unwrap();
+        assert_eq!(session.solutions.len(), 1);
+        session.verify(solved.choices[0].clone(), timeout).unwrap();
+        assert_eq!(session.solutions.len(), 1);
         for (choice, valid) in expected.iter().chain(expected.iter().rev()) {
             match session.verify(choice.clone(), timeout) {
                 Ok(result) => {
@@ -1102,6 +1339,13 @@ mod tests {
                 Err(other) => panic!("Unexpected result: {other:?}"),
             }
         }
+        assert!((2..=8).contains(&session.solutions.len()));
+        let older = session.solutions[0].clone();
+        let latest = session.solutions.last().unwrap();
+        let changed = older.iter().find(|choice| latest[choice.slot_id].word_id != choice.word_id).unwrap();
+        session.verify(changed.clone(), timeout).unwrap();
+        let cached = session.solve(timeout).unwrap();
+        assert_eq!(cached.choices[changed.slot_id].word_id, changed.word_id);
     }
 
     #[test]
